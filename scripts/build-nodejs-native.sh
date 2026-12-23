@@ -71,6 +71,22 @@ if [ -n "$missing" ]; then
 fi
 
 cd "$NODE_SRC"
+
+# Node's deps/openssl/config/*.h choose a platform's OpenSSL configuration
+# by `__linux` + CPU and fall back to linux-elf (32-bit x86) for anything
+# else: on Haiku arm64 that compiled OpenSSL's C code with 32-bit BN_ULONGs
+# under the linux-aarch64 assembly, which works on 64-bit words, and every
+# Montgomery multiplication came out wrong (nodejs_bin 24.21.0-3: EC keys
+# "not on curve", RSA keygen never ending, TLS contexts never coming back).
+# Treat Haiku as Linux there: only these headers use OPENSSL_LINUX.
+for h in deps/openssl/config/*.h; do
+	sed -i 's/^#if defined(__linux) && !defined(__ANDROID__)$/#if (defined(__linux) \&\& !defined(__ANDROID__)) || defined(__HAIKU__)/' "$h"
+done
+sed -i 's/^#elif defined(OPENSSL_LINUX) && defined(__aarch64__)$/#elif (defined(OPENSSL_LINUX) || defined(__HAIKU__)) \&\& defined(__aarch64__)/' \
+	deps/openssl/config/opensslconf_asm.h
+n=$(grep -l '__HAIKU__' deps/openssl/config/*.h | wc -l)
+[ "$n" -ge 63 ] || { echo "OpenSSL config headers: patched $n, expected 63" >&2; exit 1; }
+
 ./configure
 make -j"$(nproc)"
 

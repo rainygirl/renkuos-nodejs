@@ -13,10 +13,12 @@ RenkuOS 위에서 네이티브로 돌아가야 합니다 — 이 저장소는 �
 이거라서 택한 테스트 방식입니다.
 
 libuv, libbrotlicommon/dec/enc, libcares/libnghttp2는 이 Node 릴리스가
-필요로 하는 정확한 버전으로 함께 패키징했습니다. openssl3와 zlib은
-베이스 시스템이 이미 제공하므로 그대로 둡니다. revision 3부터는 베이스
-시스템의 `icu74` 대신 완전한 ICU를 직접 빌드해서 정적으로 링크합니다
-(`--with-intl=full-icu`) — 아래 참고.
+필요로 하는 정확한 버전으로 함께 패키징했습니다. OpenSSL과 zlib은 베이스
+시스템의 openssl3가 아니라 Node에 들어 있는 것을 정적으로 링크합니다.
+revision 3부터는 베이스 시스템의 `icu74` 대신 완전한 ICU를 직접 빌드해서
+정적으로 링크합니다(`--with-intl=full-icu`) — 아래 참고. revision 4는
+revision 3이 잘못된 설정으로 컴파일해서 암호화와 TLS가 전혀 동작하지 않던
+내장 OpenSSL을 고쳤습니다 — 아래 참고.
 
 ## 미리 빌드된 패키지 설치
 
@@ -243,6 +245,63 @@ revision 2와 똑같은 방식으로 검증했습니다 — 빌드 디렉터리�
 만든 바이너리를 그냥 실행해본 게 아니라, 실제 패키지 교체와 깨끗한
 재부팅으로 — `scripts/smoke-test-nodejs.sh`가 `Intl.DateTimeFormat`을
 포함해서 전부 통과했습니다.
+
+## Revision 4: 다른 CPU용으로 빌드된 OpenSSL, 그리고 라이브러리 링크 루프
+
+revision 3은 암호화가 망가져 있었습니다. EC 키 생성이 `point is not on
+curve`로 실패했고, RSA 키 생성은 끝나지 않았고, `tls.createSecureContext()`가
+돌아오지 않아서 `https` 요청이 어디에도 닿지 못했고, `tls`를 불러온 프로세스는
+종료할 때 멈췄습니다. 해시, AES, Ed25519/X25519는 동작했기 때문에 큰 수
+연산을 의심했습니다. BN 덧셈, 곱셈, 나눗셈은 맞았지만 몽고메리 곱셈이
+틀렸고, arm64 어셈블리(`armv8-mont.S`)만 떼어 C 참조 구현과 비교하면 맞았습니다.
+
+원인은 Node 자체의 `deps/openssl/config/*.h`입니다. Node는 OpenSSL을
+플랫폼별로 미리 설정해 두고 `bn_conf_asm.h` 같은 헤더로 하나를 고릅니다.
+
+```c
+#if defined(__linux) && !defined(__ANDROID__)
+# define OPENSSL_LINUX 1
+#endif
+#if defined(OPENSSL_LINUX) && defined(__i386__)
+...
+#elif defined(OPENSSL_LINUX) && defined(__aarch64__)
+# include "./archs/linux-aarch64/asm/include/crypto/bn_conf.h"
+...
+#else
+# include "./archs/linux-elf/asm/include/crypto/bn_conf.h"
+#endif
+```
+
+Haiku는 `__linux`를 정의하지 않으므로 이런 헤더 62개가 모두 32비트 x86 설정인
+`linux-elf`로 넘어갔고, 빌드는(revision 3의 gypi 수정대로) `linux-aarch64`
+어셈블리를 컴파일했습니다. OpenSSL의 C 코드는 32비트 `BN_ULONG`으로, 어셈블리는
+64비트 워드로 돌았던 것입니다. revision 4는 이 헤더들에서 Haiku를 Linux처럼
+취급하고(`|| defined(__HAIKU__)`. `OPENSSL_LINUX`는 다른 곳에서 쓰이지
+않습니다), 자체 `OPENSSL_LINUX` 정의가 없는 `opensslconf_asm.h`에는 Haiku
+arm64 경우를 넣었습니다. `scripts/build-nodejs-native.sh`가 `./configure` 전에
+둘 다 적용하고 63개 헤더가 모두 바뀌었는지 확인합니다.
+
+다시 빌드는 revision 3의 빌드 트리에서 증분으로 했습니다. ninja가 OpenSSL(1180개
+파일)과 그 헤더를 쓰는 Node 자체 소스(160개)만 다시 컴파일했고 V8은 건드리지
+않았습니다. hvf에서 약 25분 걸렸습니다.
+
+패키징에는 더 오래된 버그가 하나 더 있었습니다. `stage-nodejs-package.sh`가
+`$LIBDIR`의 파일을 전부 복사했는데, 빌드 머신의 그 디렉터리에는 링커용
+버전 없는 링크(`libexecinfo.so`, `libicu*.so*`, `/boot/system/lib`를 가리킴)도
+있었습니다. 패키지에 들어간 `lib/libexecinfo.so ->
+/boot/system/lib/libexecinfo.so.1.1`이 libexecinfo 패키지 자신의
+`lib/libexecinfo.so`(그 패키지의 `libexecinfo.so.1.1`이 가리키는 실제 파일)를
+가려서 심볼릭 링크 루프가 생겼고, packagefs가 nodejs_bin 쪽을 고르면
+`node-real`이 시작하지 못했습니다("Cannot open file libexecinfo.so.1.1").
+revision 4는 런타임 라이브러리 여섯 개만 이름으로 골라 넣고
+`lib:libexecinfo`를 requires에 넣었습니다.
+
+확인: RenkuOS arm64 CI 이미지(hrev60072+2419), QEMU, pkgman으로 패키지 설치.
+P-256/P-384/P-521/secp256k1 EC 키와 서명·검증, RSA-2048, ECDH, AES-GCM,
+SHA-256, TLS 컨텍스트, `https://api.anthropic.com`으로 `fetch`(401, 인증서
+검증됨), `https://expired.badssl.com` 거부(`CERT_HAS_EXPIRED`), 프로세스 정상
+종료. 이 위에서 Claude Code 2.1.112(renkuos-claude-cli)가 돕니다: 설치, TUI,
+도구 호출, `claude -p`로 API 연결.
 
 ## 라이선스
 

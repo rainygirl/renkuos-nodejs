@@ -5,9 +5,12 @@ golang_bin or fastfetch -- Node's own build (gyp/ninja, plus running the freshly
 node_mksnapshot on the target itself to generate the V8 startup snapshot) needs to run \
 natively, not just cross-compile. Bundles libuv, libbrotlicommon/dec/enc and \
 libcares/libnghttp2 runtimes, since those are not separately on this repository and/or \
-not at the version this Node needs; openssl3 and zlib are left to the base \
-system, which already provides them (confirmed present under /boot/system/lib on the \
-RENKU arm64 image). Revision 3 builds and statically links a full ICU \
+not at the version this Node needs; OpenSSL and zlib are Node's own bundled copies, \
+linked in statically. Revision 4 fixes that OpenSSL: Node's deps/openssl/config headers \
+fell back to the 32-bit x86 (linux-elf) configuration on Haiku while the arm64 assembly \
+was compiled, so no EC key, RSA key or TLS context worked; it also packages only the six \
+runtime libraries (revision 3's stray lib/libexecinfo.so link made a symlink loop with \
+the libexecinfo package). Revision 3 builds and statically links a full ICU \
 (--with-intl=full-icu) instead of depending on the base system's own icu74 -- see below. \
 Revision 2 fixes two issues found stress-testing a real Next.js app \
 over SSH, the only way most users reach this package: (1) this image's icu74 is a \
@@ -39,7 +42,7 @@ add it) and the exact same WASM-backed build succeeds. Confirmed end to end twic
 hook, or nodejs_bin change needed."
 HOMEPAGE="https://nodejs.org/"
 VERSION="24.21.0"
-REVISION="3"
+REVISION="4"
 LICENSE="MIT"
 COPYRIGHT="2009-2026 Node.js contributors"
 ARCHITECTURES_SUPPORTED="arm64"
@@ -48,7 +51,8 @@ PROVIDES="nodejs_bin = $VERSION
 cmd:node = $VERSION
 cmd:npm = $VERSION
 cmd:npx = $VERSION"
-REQUIRES="haiku"
+REQUIRES="haiku
+lib:libexecinfo"
 
 # Provenance of the upstream source this was built from -- not a
 # haikuporter SOURCE_URI/CHECKSUM_SHA256 this recipe can actually be

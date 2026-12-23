@@ -20,7 +20,7 @@
 #   -> /tmp/nodejs-stage/nodejs_bin-$VER-$REV-arm64.hpkg
 set -e
 VER=24.21.0
-REV=${REV:-2}
+REV=${REV:-4}
 NODE_SRC=${NODE_SRC:-.}
 LIBDIR=${LIBDIR:-./renku-libs}
 W=${W:-/tmp/nodejs-stage}
@@ -71,7 +71,18 @@ rm -rf "$root/lib/node/npm/test" "$root/lib/node/npm/docs" \
 # dec,enc}, libcares, libnghttp2 -- built the same way, from this same
 # checkout's deps/ sources. openssl3, icu74 and zlib are left to the base
 # system, which already provides them.
-cp -P "$LIBDIR"/lib*.so* "$root/lib/"
+#
+# Only those six, by name: $LIBDIR on the build machine also holds the
+# unversioned build-time links the linker wanted (libexecinfo.so,
+# libicu*.so*, pointing into /boot/system/lib). Revision 3 packaged them
+# too, and its lib/libexecinfo.so -> /boot/system/lib/libexecinfo.so.1.1
+# hid the libexecinfo package's own lib/libexecinfo.so, the file that
+# libexecinfo.so.1.1 links to: a symlink loop, and node-real failing to
+# start ("Cannot open file libexecinfo.so.1.1") whenever packagefs picked
+# nodejs_bin's entry.
+for lib in uv brotlicommon brotlidec brotlienc cares nghttp2; do
+	cp -P "$LIBDIR"/lib$lib.so* "$root/lib/"
+done
 
 cp "$NODE_SRC/LICENSE" "$root/documentation/packages/nodejs_bin/"
 
@@ -97,6 +108,7 @@ provides {
 }
 requires {
 	haiku
+	lib:libexecinfo
 }
 INFO
 

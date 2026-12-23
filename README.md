@@ -12,10 +12,12 @@ fixed) stress-testing a real Next.js app over SSH, the only way most users
 actually reach a packaged binary like this.
 
 Bundles libuv, libbrotlicommon/dec/enc and libcares/libnghttp2 at the
-exact versions this Node release needs; openssl3 and zlib are left to the
-base system, which already provides them. Revision 3 builds and statically
-links a full ICU (`--with-intl=full-icu`) instead of using the base
-system's own `icu74` -- see below.
+exact versions this Node release needs. OpenSSL and zlib are Node's own
+bundled copies, linked in statically (not the base system's openssl3).
+Revision 3 builds and statically links a full ICU (`--with-intl=full-icu`)
+instead of using the base system's own `icu74` -- see below. Revision 4
+fixes the bundled OpenSSL, which revision 3 had compiled with the wrong
+configuration: no crypto or TLS worked -- see below.
 
 ## Installing the prebuilt package
 
@@ -246,6 +248,66 @@ Verified the same way revision 2 was -- a real package swap plus a clean
 reboot, not just running the freshly built binary from the build
 directory -- with `scripts/smoke-test-nodejs.sh` passing in full,
 `Intl.DateTimeFormat` included.
+
+## Revision 4: OpenSSL built for the wrong CPU, and a library link loop
+
+Revision 3's crypto was broken: EC key generation failed with `point is
+not on curve`, RSA key generation never finished, `tls.createSecureContext()`
+never returned (so no `https` request got anywhere), and a process that had
+loaded `tls` hung at exit. Hashes, AES and Ed25519/X25519 worked, which is
+what pointed at big-number arithmetic: plain BN add, multiply and divide
+were right, Montgomery multiplication was not, and the arm64 assembly
+(`armv8-mont.S`), tested on its own against a C reference, was right too.
+
+The cause is Node's own `deps/openssl/config/*.h`. Node ships OpenSSL
+pre-configured per platform and picks one with headers like
+`bn_conf_asm.h`:
+
+```c
+#if defined(__linux) && !defined(__ANDROID__)
+# define OPENSSL_LINUX 1
+#endif
+#if defined(OPENSSL_LINUX) && defined(__i386__)
+...
+#elif defined(OPENSSL_LINUX) && defined(__aarch64__)
+# include "./archs/linux-aarch64/asm/include/crypto/bn_conf.h"
+...
+#else
+# include "./archs/linux-elf/asm/include/crypto/bn_conf.h"
+#endif
+```
+
+Haiku does not define `__linux`, so all 62 such headers fell through to
+`linux-elf`, the 32-bit x86 configuration, while the build (revision 3's
+gypi fix) compiled the `linux-aarch64` assembly. OpenSSL's C code ran with
+32-bit `BN_ULONG`s, its assembly with 64-bit words. Revision 4 treats Haiku
+as Linux in those headers (`|| defined(__HAIKU__)`; `OPENSSL_LINUX` is used
+nowhere else) and gives `opensslconf_asm.h`, which tests no `OPENSSL_LINUX`
+of its own, a Haiku arm64 case. `scripts/build-nodejs-native.sh` applies
+both before `./configure` and checks that all 63 headers were changed.
+
+The rebuild was incremental, in revision 3's own build tree: ninja
+recompiled OpenSSL (1180 files) and Node's own sources that include its
+headers (160), not V8 -- about 25 minutes under hvf.
+
+The packaging had a second, older bug. `stage-nodejs-package.sh` copied
+everything in `$LIBDIR`, which on the build machine also holds the
+unversioned links the linker wanted (`libexecinfo.so`, `libicu*.so*`,
+pointing into `/boot/system/lib`). The packaged
+`lib/libexecinfo.so -> /boot/system/lib/libexecinfo.so.1.1` hid the
+libexecinfo package's own `lib/libexecinfo.so`, the file its
+`libexecinfo.so.1.1` links to: a symlink loop, and `node-real` would not
+start ("Cannot open file libexecinfo.so.1.1") whenever packagefs picked
+nodejs_bin's entry. Revision 4 packages only the six runtime libraries by
+name and requires `lib:libexecinfo`.
+
+Verified on a RenkuOS arm64 CI image (hrev60072+2419) in QEMU, the package
+installed with pkgman: EC keys on P-256/P-384/P-521/secp256k1 with
+sign and verify, RSA-2048, ECDH, AES-GCM, SHA-256, a TLS context; `fetch` to
+`https://api.anthropic.com` (401, certificate verified) and
+`https://expired.badssl.com` rejected (`CERT_HAS_EXPIRED`); processes exit.
+Claude Code 2.1.112 (renkuos-claude-cli) now runs on it: install, the TUI, a
+tool call, and `claude -p` reaching the API.
 
 ## License
 
